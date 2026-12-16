@@ -626,6 +626,7 @@ class Qwen3Attention(nn.Module):
 
     def __init__(self, config: Qwen3Config, layer_idx: int):
         super().__init__()
+        self.sp_attention = None
         self.config = config
         self.layer_idx = layer_idx
         self.head_dim = getattr(
@@ -970,6 +971,18 @@ class Qwen3Attention(nn.Module):
             [query_states_t, query_states_h, query_states_w], dim=-1
         )
         key_states = torch.cat([key_states_t, key_states_h, key_states_w], dim=-1)
+
+        if self.sp_attention is not None and not kwargs.get("update_cache", True):
+            from ..parallel import attend_image
+
+            output = attend_image(
+                self.sp_attention,
+                past_key_values.layers[self.layer_idx],
+                query_states.transpose(1, 2).contiguous(),
+                key_states.transpose(1, 2).contiguous(),
+                value_states.transpose(1, 2).contiguous(),
+            )
+            return self.o_proj_mot_gen(output.reshape(*input_shape, -1)), None
 
         if (attend := kwargs.get("graph_attention")) is not None:
             output = attend(
@@ -1541,6 +1554,7 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
 
     def __init__(self, config):
         super().__init__(config)
+        self.sampling_group = None
         self.model = self._model_cls(config)
         self.vocab_size = config.vocab_size
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)

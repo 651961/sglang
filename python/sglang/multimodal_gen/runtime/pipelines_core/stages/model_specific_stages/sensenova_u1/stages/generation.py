@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any
 
 import torch
@@ -17,14 +17,23 @@ from sglang.multimodal_gen.configs.sensenova_u1 import (
     SENSENOVA_U1_REQUEST_EXTRA_KEY,
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+from sglang.multimodal_gen.runtime.models.sensenova_u1.loader import (
+    prepare_rollout_model,
+)
 from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.generation_graph import (
     generation_graph,
 )
+from sglang.multimodal_gen.runtime.models.sensenova_u1.rollout import generate
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
     OutputBatch,
     Req,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
+from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
+    RolloutDebugTensors,
+    RolloutDitTrajectory,
+    RolloutTrajectoryData,
+)
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
 
@@ -89,12 +98,22 @@ class SenseNovaU1GenerationStage(PipelineStage):
         return RoleType.DENOISER
 
     def forward(self, batch: Req, server_args: ServerArgs) -> OutputBatch:
-        options = SenseNovaU1GenerationOptions.from_batch(batch)
+        from sglang.multimodal_gen.runtime.managers.forward_context import (
+            set_forward_context,
+        )
+
+        with set_forward_context(0, None, forward_batch=batch):
+            return self._generate(batch, server_args)
+
+    def _generate(self, batch: Req, server_args: ServerArgs) -> OutputBatch:
         if int(batch.num_outputs_per_prompt) != 1:
             raise ValueError(
                 "SenseNova-U1 expects output expansion before generation; "
                 f"got num_outputs_per_prompt={batch.num_outputs_per_prompt}."
             )
+        if batch.sampling_params.rollout or batch.sampling_params.image_path:
+            return self._generate_rollout(batch)
+        options = SenseNovaU1GenerationOptions.from_batch(batch)
         prompts = batch.prompt if isinstance(batch.prompt, list) else [batch.prompt]
         batch_size = len(prompts)
         if batch_size == 0:
@@ -168,4 +187,70 @@ class SenseNovaU1GenerationStage(PipelineStage):
             output=samples,
             metrics=batch.metrics,
             usage=usage,
+        )
+
+    def _generate_rollout(self, batch: Req) -> OutputBatch:
+        cfg = batch.sampling_params
+        if not isinstance(batch.prompt, str):
+            raise ValueError("U1 rollout requires a single prompt per request")
+        if self.model.processor is None:
+            prepare_rollout_model(self.model, self.tokenizer)
+        prompt = {"prompt": batch.prompt, "image": batch.condition_image}
+        actions = next(
+            generate(
+                self.model, prompt, cfg, on_step=lambda: self.check_cancelled(batch)
+            )
+        )
+        trajectory = RolloutTrajectoryData()
+        usage = None
+        if cfg.rollout_mode == "image":
+            image = actions[0]
+            output = _denorm_sensenova_output(image["endpoint"])
+            if "think_token_ids" in image:
+                ids = image["think_token_ids"].cpu()
+                usage = {
+                    "think_text": self.tokenizer.decode(ids, skip_special_tokens=False)
+                }
+                if cfg.rollout:
+                    trajectory.actions = [[{"think_token_ids": ids}]]
+            if cfg.rollout and "states" in image:
+                # Include the raw final state, before conversion to display pixels.
+                latents = torch.cat(
+                    (image["states"].cpu(), image["endpoint"][None].cpu())
+                )
+                trajectory.dit_trajectory = RolloutDitTrajectory(
+                    latents=latents[None],
+                    timesteps=image["times"][:, 0].cpu(),
+                    sigmas=image["sigmas"].cpu(),
+                )
+            if "rollout_log_probs" in image:
+                trajectory.rollout_log_probs = image["rollout_log_probs"][None]
+            if "rollout_model_outputs" in image:
+                trajectory.rollout_debug_tensors = RolloutDebugTensors(
+                    **{f.name: image[f.name][None] for f in fields(RolloutDebugTensors)}
+                )
+            elif cfg.rollout and "old_velocities" in image:
+                trajectory.rollout_debug_tensors = RolloutDebugTensors(
+                    rollout_model_outputs=image["old_velocities"][None].cpu(),
+                )
+        else:
+            output = "".join(
+                self.tokenizer.decode(
+                    action["sampled_token_ids"], skip_special_tokens=True
+                )
+                if "sampled_token_ids" in action
+                else "<image>"
+                for action in actions
+            )
+            trajectory.actions = [
+                [
+                    {name: tensor.cpu() for name, tensor in action.items()}
+                    for action in actions
+                ]
+            ]
+        return OutputBatch(
+            output=[output],
+            usage=usage,
+            metrics=batch.metrics,
+            rollout_trajectory_data=trajectory if cfg.rollout else None,
         )

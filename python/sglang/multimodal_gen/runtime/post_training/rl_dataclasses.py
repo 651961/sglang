@@ -41,6 +41,8 @@ class RolloutTrajectoryData:
     rollout_debug_tensors: RolloutDebugTensors | None = None
     denoising_env: RolloutDenoisingEnv | None = None
     dit_trajectory: RolloutDitTrajectory | None = None
+    # Ordered, variable-length text and image actions per output.
+    actions: list[list[dict[str, torch.Tensor]]] | None = None
 
 
 def _cat_per_output(tensors: list[torch.Tensor | None]) -> torch.Tensor | None:
@@ -210,6 +212,11 @@ def concat_rollout_trajectory_data(
         rollout_debug_tensors=debug_tensors,
         denoising_env=_cat_envs([data.denoising_env for data in per_output]),
         dit_trajectory=dit_trajectory,
+        actions=(
+            [row for data in per_output for row in data.actions]
+            if all(data.actions is not None for data in per_output)
+            else None
+        ),
     )
 
 
@@ -257,6 +264,11 @@ def slice_rollout_trajectory_range(
         ),
         rollout_debug_tensors=debug_tensors,
         denoising_env=_slice_env(rollout_trajectory_data.denoising_env, start, end),
+        actions=(
+            rollout_trajectory_data.actions[start:end]
+            if rollout_trajectory_data.actions is not None
+            else None
+        ),
         dit_trajectory=dit_trajectory,
     )
 

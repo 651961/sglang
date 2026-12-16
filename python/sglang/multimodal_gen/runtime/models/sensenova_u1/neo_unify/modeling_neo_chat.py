@@ -11,6 +11,7 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.modeling_utils import PreTrainedModel
 from transformers.utils import logging
 
+from ..sampling import apply_cfg, guided_velocity
 from .configuration_neo_chat import NEOChatConfig, NEOMoELLMConfig
 from .conversation import get_conv_template
 from .generation_graph import generation_graph
@@ -169,30 +170,6 @@ def clear_flash_kv_cache(past_key_values):
             delattr(layer, "flash_cache_layout")
 
 
-def optimized_scale(positive_flat, negative_flat):
-    # Force the divisor computation to float32 regardless of the surrounding
-    # autocast (the squared-norm/division is what we don't want in fp16/bf16).
-    # ``device_type`` is taken from the input so this runs equally on CUDA and
-    # XPU; ``mps`` is rerouted to ``cpu`` because torch.autocast rejects it.
-    device_type = positive_flat.device.type
-    if device_type == "mps":
-        device_type = "cpu"
-    with torch.autocast(device_type=device_type, enabled=False):
-        positive_flat = positive_flat.float()
-        negative_flat = negative_flat.float()
-
-        # Calculate dot production
-        dot_product = torch.sum(positive_flat * negative_flat, dim=1, keepdim=True)
-
-        # Squared norm of uncondition
-        squared_norm = torch.sum(negative_flat**2, dim=1, keepdim=True) + 1e-8
-
-        # st_star = v_cond^T * v_uncond / ||v_uncond||^2
-        st_star = dot_product / squared_norm
-
-    return st_star
-
-
 def _randn_with_seed(shape, *, device, dtype, seed: int | list[int]) -> torch.Tensor:
     if isinstance(seed, list):
         if len(shape) == 0 or len(seed) != shape[0]:
@@ -231,7 +208,107 @@ def _randn_with_seed(shape, *, device, dtype, seed: int | list[int]) -> torch.Te
     return torch.randn(shape, device=device, dtype=dtype, generator=generator)
 
 
+class _DecodeCache:
+    """Fixed slots for a shared prefix. Position zero restarts a reused slot."""
+
+    def __init__(self, cache, capacity, max_tokens):
+        self.prefix = cache.get_seq_length()
+        self.capacity = capacity
+        self.max_tokens = max_tokens
+
+        def allocate(source):
+            _, heads, _, dim = source.shape
+            result = source.new_zeros(capacity, heads, self.prefix + max_tokens, dim)
+            result[:, :, : self.prefix].copy_(source)
+            return result
+
+        self.layers = [
+            (allocate(layer.keys), allocate(layer.values)) for layer in cache.layers
+        ]
+
+    def prepare(self, slots, positions, device):
+        if not slots or len(positions) != len(slots) or len(set(slots)) != len(slots):
+            raise ValueError("Expected one decode position per active slot")
+        if min(slots) < 0 or max(slots) >= self.capacity:
+            raise ValueError("Decode slot outside cache")
+        if min(positions) < 0 or max(positions) >= self.max_tokens:
+            raise ValueError("Decode position outside cache")
+        self.slots = torch.tensor(slots, device=device)
+        self.dense = slots == list(range(len(slots)))
+        self.end = self.prefix + max(positions) + 1
+        offsets = torch.tensor(positions, device=device)
+        self.positions = self.prefix + offsets
+        mask = None
+        if min(positions) != max(positions):
+            invalid = torch.arange(self.end, device=device) > self.positions[:, None]
+            mask = torch.zeros_like(invalid, dtype=torch.float32)
+            mask.masked_fill_(invalid, -torch.inf)
+            mask = mask[:, None, None, :]
+        return offsets, mask
+
+    def get_seq_length(self):
+        return self.end - 1
+
+    def update(self, key_states, value_states, layer_idx, cache_kwargs=None):
+        def append(buffer, states):
+            buffer[self.slots, :, self.positions, :] = states[:, :, 0, :]
+            active = buffer[:, :, : self.end]
+            if self.dense:
+                return active[: len(self.slots)]
+            return active.index_select(0, self.slots)
+
+        keys, values = self.layers[layer_idx]
+        return append(keys, key_states), append(values, value_states)
+
+
+class _PrefixCache:
+    """Keep one prompt's KV state while the caller controls sampling and replay."""
+
+    def __init__(self, lm, cache, hidden, next_time, banned_tokens, has_image):
+        self.lm = lm
+        self.sampling_group = lm.sampling_group
+        self.cache = cache
+        self.hidden = hidden
+        self.next_time = next_time
+        self.banned_tokens = banned_tokens
+        self.has_image = has_image
+        self.image_shape = None
+
+    @torch.no_grad()
+    def start_decode(self, capacity: int, max_tokens: int):
+        """Reserve text slots and return the common first-token distribution."""
+        if capacity <= 0 or max_tokens <= 0 or self.image_shape is not None:
+            raise ValueError("Expected a positive text batch on a fresh prefix")
+        self.decode_cache = _DecodeCache(self.cache, capacity, max_tokens)
+        return self.lm.lm_head(self.hidden).float()
+
+    @torch.no_grad()
+    def decode(self, slots: list[int], tokens: torch.Tensor, positions: list[int]):
+        """Append one token at each active slot's zero-based suffix position."""
+        if tokens.shape != (len(slots),):
+            raise ValueError("Expected one token per active slot")
+        offsets, mask = self.decode_cache.prepare(slots, positions, tokens.device)
+        indexes = tokens.new_zeros(len(slots), 3, 1)
+        indexes[:, 0, 0] = self.next_time + offsets
+        lm = self.lm
+        output = lm.model(
+            input_ids=tokens[:, None],
+            indexes=indexes,
+            attention_mask={"full_attention": mask},
+            past_key_values=self.decode_cache,
+            use_cache=True,
+        )
+        return lm.lm_head(output.last_hidden_state[:, -1]).float()
+
+
 class NEOChatModel(PreTrainedModel):
+    # Native adapters already use full model names. ComfyUI's diffusion_model
+    # prefix is stripped by LoRAPipeline and its layers are generation-only.
+    param_names_mapping = {}
+    lora_param_names_mapping = {
+        r"^layers\.(\d+)\.mlp\.": r"language_model.model.layers.\1.mlp_mot_gen.",
+        r"^layers\.(\d+)\.self_attn\.([qkvo]_proj)\.": r"language_model.model.layers.\1.self_attn.\2_mot_gen.",
+    }
     config_class = NEOChatConfig
     main_input_name = "pixel_values"
     base_model_prefix = "language_model"
@@ -258,6 +335,8 @@ class NEOChatModel(PreTrainedModel):
         use_flash_attn=True,
     ):
         super().__init__(config)
+        self.sp_group = self.cfg_group = None
+        self.processor = None
 
         assert version_cmp(transformers.__version__, "4.37.0", "ge")
         patch_size = config.vision_config.patch_size
@@ -562,34 +641,28 @@ class NEOChatModel(PreTrainedModel):
     def _generate_think(
         self,
         tokenizer,
-        prefix_outputs,
+        last_logits,
         past_key_values,
         t_idx,
         IMG_START_TOKEN,
         max_think_tokens=1024,
+        on_step=None,
     ):
         template = get_conv_template(self.template)
         eos_token_id = tokenizer.convert_tokens_to_ids(template.sep.strip())
         think_end_token_id = tokenizer.convert_tokens_to_ids("</think>")
         think_token_ids = []
-        next_token = torch.argmax(prefix_outputs.logits[:, -1, :], dim=-1)
+        group = self.language_model.sampling_group
+        next_token = torch.argmax(last_logits, dim=-1)
 
         for _ in range(max_think_tokens):
+            if on_step is not None:
+                on_step()
+            if group is not None:
+                next_token = group.broadcast(next_token)
             token_item = next_token.item()
             if token_item == eos_token_id:
                 break
-            if token_item == think_end_token_id:
-                self.language_model.model.current_index = t_idx
-                outputs = self.language_model(
-                    input_ids=next_token.unsqueeze(0),
-                    past_key_values=past_key_values,
-                    use_cache=True,
-                )
-                past_key_values = outputs.past_key_values
-                t_idx += 1
-                think_token_ids.append(token_item)
-                break
-
             think_token_ids.append(token_item)
 
             self.language_model.model.current_index = t_idx
@@ -600,6 +673,8 @@ class NEOChatModel(PreTrainedModel):
             )
             past_key_values = outputs.past_key_values
             t_idx += 1
+            if token_item == think_end_token_id:
+                break
 
             next_token = torch.argmax(outputs.logits[:, -1, :], dim=-1)
 
@@ -610,9 +685,21 @@ class NEOChatModel(PreTrainedModel):
         )["input_ids"].to(self.device)
         t_idx = self._append_text_tokens_to_cache(past_key_values, t_idx, append_ids)
 
-        think_text = tokenizer.decode(think_token_ids, skip_special_tokens=False)
+        return past_key_values, t_idx, think_token_ids
 
-        return past_key_values, t_idx, think_text
+    def extend_image_prefix(self, prefix, max_tokens, on_step):
+        """Append greedy thinking and the image start to the positive KV cache."""
+        prefix.cache, last_time, ids = self._generate_think(
+            self.tokenizer,
+            self.language_model.lm_head(prefix.hidden),
+            prefix.cache,
+            prefix.next_time.item() - 1,
+            "<img>",
+            max_think_tokens=max_tokens,
+            on_step=on_step,
+        )
+        prefix.next_time.fill_(last_time + 1)
+        return torch.tensor(ids, dtype=torch.long, device=self.device)
 
     def _t2i_predict_v(
         self,
@@ -629,6 +716,18 @@ class NEOChatModel(PreTrainedModel):
     ):
         B, L = z.shape[0], z.shape[1]
 
+        sp = self.sp_group
+        if sp is not None:
+            if L % sp.world_size:
+                raise ValueError(
+                    f"Image token count {L} must be divisible by sp_degree={sp.world_size}"
+                )
+            input_embeds = input_embeds.chunk(sp.world_size, dim=1)[
+                sp.rank_in_group
+            ].contiguous()
+            indexes_image = indexes_image.chunk(sp.world_size, dim=-1)[
+                sp.rank_in_group
+            ].contiguous()
         if decoder_output is None:
             hidden_states = self.language_model.model(
                 inputs_embeds=input_embeds,
@@ -648,6 +747,8 @@ class NEOChatModel(PreTrainedModel):
             decoder.current_index = indexes_image[0].max()
             hidden_states = decoder.norm_mot_gen(decoder_output)
 
+        if sp is not None:
+            hidden_states = sp.all_gather(hidden_states.contiguous(), dim=1)
         hidden_states = hidden_states[:, -image_token_num:]
         if self.use_pixel_head:
             merge_size = int(1 / self.downsample_ratio)
@@ -688,6 +789,166 @@ class NEOChatModel(PreTrainedModel):
 
         v_pred = (x_pred - z) / (1 - t).clamp_min(self.config.t_eps)
         return v_pred
+
+    def get_weight_update_parameters(self):
+        """Expose native checkpoint names and keep derived FP8 scales out of updates."""
+        from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
+
+        if any(
+            isinstance(layer, BaseLayerWithLoRA) and layer.merged
+            for layer in self.modules()
+        ):
+            raise ValueError("Unmerge LoRA before refreshing U1 base weights")
+        for name, param in self.named_parameters():
+            if param.dtype == torch.uint8 or (
+                param.dtype == torch.float8_e4m3fn
+                and not hasattr(param, "weight_update_loader")
+            ):
+                raise ValueError(
+                    "U1 packed weights require a compatible refresh loader"
+                )
+            if not name.endswith(".weight_scale"):
+                yield name.replace(".base_layer.", "."), param
+
+    @torch.inference_mode()
+    def update_weights_from_tensor(self, weights):
+        """Refresh in place between requests without materializing another model."""
+        from sglang.multimodal_gen.runtime.post_training.weights_updater import (
+            load_weights_into_model,
+        )
+
+        state = dict(self.get_weight_update_parameters())
+        if state.keys() != weights.keys():
+            raise ValueError("Tensor names changed during reload")
+        for name, value in weights.items():
+            param = state[name]
+            if (
+                getattr(param, "full_shape", param.shape) != value.shape
+                or getattr(param, "weight_loader_dtype", param.dtype) != value.dtype
+            ):
+                raise ValueError(f"Incompatible tensor on reload: {name}")
+        load_weights_into_model(weights.items(), state)
+
+    @torch.no_grad()
+    def prefill(self, prefix):
+        """Encode chat or image guidance prefixes once per request."""
+        if isinstance(prefix, dict):
+            return {name: self.prefill(branch) for name, branch in prefix.items()}
+        ids = prefix.ids
+        if ids.ndim != 2 or ids.size(0) != 1 or not ids.numel():
+            raise ValueError("Expected a single non-empty prompt")
+        if (prefix.pixels is None) != (prefix.grid is None):
+            raise ValueError("Image patches and grid must be supplied together")
+        image, positions = self.processor.positions(ids[0], prefix.grid)
+        patches = 0 if prefix.pixels is None else len(prefix.pixels)
+        if patches != image.sum().item() * int(1 / self.downsample_ratio) ** 2:
+            raise ValueError("Image patch count does not match prompt")
+        indexes = positions.T.contiguous()
+        inputs = self.language_model.get_input_embeddings()(ids)
+        if prefix.pixels is not None:
+            features = self.vision_model(
+                pixel_values=prefix.pixels, grid_hw=prefix.grid, return_dict=True
+            ).last_hidden_state
+            inputs[0, image] = features.reshape(-1, inputs.size(-1))
+        output = self.language_model.model(
+            inputs_embeds=inputs,
+            indexes=indexes,
+            attention_mask={"full_attention": create_block_causal_mask(indexes[0])},
+            use_cache=True,
+        )
+        return _PrefixCache(
+            self.language_model,
+            output.past_key_values,
+            output.last_hidden_state[:, -1].clone(),
+            indexes[0, -1] + 1,
+            self.processor.banned_tokens(prefix),
+            has_image=prefix.grid is not None,
+        )
+
+    def _image_noise_scale(self, image_seq_len):
+        scale = self.noise_scale
+        if self.noise_scale_mode in ("resolution", "dynamic", "dynamic_sqrt"):
+            scale *= math.sqrt(
+                image_seq_len / float(self.noise_scale_base_image_seq_len)
+            )
+            if self.noise_scale_mode == "dynamic_sqrt":
+                scale = math.sqrt(scale)
+        return min(scale, self.noise_scale_max_value)
+
+    def _image_features(self, images, grid_hw):
+        patches = self.patchify(images, self.patch_size, channel_first=True)
+        return self.extract_feature(patches.flatten(0, 1), grid_hw=grid_hw).view(
+            len(images), -1, self.config.llm_config.hidden_size
+        )
+
+    @torch.no_grad()
+    def guided_velocities(self, prefixes, states, times, cfg):
+        """Share one image encoding across text, reference and unconditional branches."""
+        states = states.float()
+        batch, channels, height, width = states.shape
+        tile = int(self.patch_size / self.downsample_ratio)
+        if channels != 3 or height % tile or width % tile:
+            raise ValueError(
+                f"Expected an RGB state with dimensions divisible by {tile}"
+            )
+        token_h, token_w = height // tile, width // tile
+        count = token_h * token_w
+        times = times.float().reshape(-1).expand(batch)
+        # All guidance branches share the same image grid across denoising steps.
+        cond = prefixes["cond"]
+        if cond.image_shape is None:
+            cond.grid = cond.next_time.new_tensor(
+                [[height // self.patch_size, width // self.patch_size]]
+            )
+            scale = self._image_noise_scale(count) / self.noise_scale_max_value
+            cond.noise_embedding = self.fm_modules["noise_scale_embedder"](
+                times.new_full((1,), scale)
+            )
+        elif cond.image_shape != states.shape[1:]:
+            raise ValueError("Image size changed during denoising")
+        features = self._image_features(
+            states.to(self.dtype), cond.grid.expand(batch, -1)
+        )
+        condition = self.fm_modules["timestep_embedder"](times) + cond.noise_embedding
+        embeds = features + condition[:, None, :]
+        z = self.patchify(states, tile)
+        predictions = {}
+        group = self.cfg_group if len(prefixes) > 1 else None
+        for i, (name, prefix) in enumerate(prefixes.items()):
+            if group is not None and i < 2 and i != group.rank_in_group:
+                continue
+            if prefix.image_shape is None:
+                prefix.coords = self._build_t2i_image_indexes(
+                    token_h, token_w, prefix.next_time, states.device
+                )
+                prefix.image_shape = states.shape[1:]
+                prefix.image_batch_size = None
+            if prefix.image_batch_size != batch:
+                prepare_flash_kv_cache(
+                    prefix.cache, current_len=count, batch_size=batch
+                )
+                prefix.image_batch_size = batch
+            velocity = self._t2i_predict_v(
+                embeds,
+                prefix.coords,
+                {"full_attention": None},
+                prefix.cache,
+                times[:, None, None],
+                z,
+                count,
+                image_size=(width, height),
+            )
+            predictions[name] = self.unpatchify(
+                velocity, tile, h=height, w=width
+            ).float()
+        if group is not None:
+            names = list(prefixes)[:2]
+            pair = group.all_gather(
+                predictions[names[group.rank_in_group]].contiguous(),
+                separate_tensors=True,
+            )
+            predictions.update(zip(names, pair, strict=True))
+        return guided_velocity(cfg, predictions, times, edit=cond.has_image)
 
     @torch.no_grad()
     def t2i_generate(
@@ -809,15 +1070,16 @@ class NEOChatModel(PreTrainedModel):
             device = outputs_condition.logits.device
             dtype = outputs_condition.logits.dtype
             t_index_condition = indexes_condition[0].max().item()
-            past_key_values_condition, t_index_condition, think_text = (
+            past_key_values_condition, t_index_condition, think_ids = (
                 self._generate_think(
                     tokenizer,
-                    outputs_condition,
+                    outputs_condition.logits[:, -1, :],
                     past_key_values_condition,
                     t_index_condition,
                     IMG_START_TOKEN,
                 )
             )
+            think_text = tokenizer.decode(think_ids, skip_special_tokens=False)
             indexes_image_condition = self._build_t2i_image_indexes(
                 token_h,
                 token_w,
@@ -884,7 +1146,7 @@ class NEOChatModel(PreTrainedModel):
             past_key_values_condition,
             current_len=token_h * token_w,
             batch_size=batch_size,
-            prefix_lengths=condition_prefix_lengths,
+            prefix_lengths=None if think_mode else condition_prefix_lengths,
         )
         if past_key_values_uncondition is not None:
             prepare_flash_kv_cache(
@@ -899,14 +1161,7 @@ class NEOChatModel(PreTrainedModel):
         grid_w = image_size[0] // self.patch_size
         grid_hw = torch.tensor([[grid_h, grid_w]] * batch_size, device=device)
 
-        noise_scale = self.noise_scale
-        if self.noise_scale_mode in ("resolution", "dynamic", "dynamic_sqrt"):
-            base = float(self.noise_scale_base_image_seq_len)
-            scale = math.sqrt((grid_h * grid_w) / (merge_size**2) / base)
-            noise_scale = scale * float(self.noise_scale)
-            if self.noise_scale_mode == "dynamic_sqrt":
-                noise_scale = math.sqrt(noise_scale)
-        noise_scale = min(noise_scale, self.noise_scale_max_value)
+        noise_scale = self._image_noise_scale(token_h * token_w)
         image_prediction = noise_scale * _randn_with_seed(
             (batch_size, 3, image_size[1], image_size[0]),
             device=device,
@@ -958,13 +1213,7 @@ class NEOChatModel(PreTrainedModel):
             t_next = timesteps[step_i + 1]
 
             z = self.patchify(image_prediction, self.patch_size * merge_size)
-            image_input = self.patchify(
-                image_prediction, self.patch_size, channel_first=True
-            )
-            image_embeds = self.extract_feature(
-                image_input.view(batch_size * grid_h * grid_w, -1),
-                grid_hw=grid_hw,
-            ).view(batch_size, token_h * token_w, -1)
+            image_embeds = self._image_features(image_prediction, grid_hw)
             if denoise_embeddings is not None:
                 timestep_embeddings = denoise_embeddings[step_i].view(1, 1, -1)
             else:
@@ -993,11 +1242,15 @@ class NEOChatModel(PreTrainedModel):
                     warmup,
                 )
 
+            group = self.cfg_group if use_cfg else None
+            negative_rank = group is not None and group.rank_in_group == 1
             v_pred_condition = self._t2i_predict_v(
                 image_embeds,
-                indexes_image_condition,
+                indexes_image_uncondition if negative_rank else indexes_image_condition,
                 attention_mask_condition,
-                past_key_values_condition,
+                past_key_values_uncondition
+                if negative_rank
+                else past_key_values_condition,
                 t,
                 z,
                 image_token_num=token_h * token_w,
@@ -1006,7 +1259,11 @@ class NEOChatModel(PreTrainedModel):
                 decoder_output=paired[0] if paired is not None else None,
             )
 
-            if use_cfg:
+            if group is not None:
+                v_pred_condition, v_pred_uncondition = group.all_gather(
+                    v_pred_condition.contiguous(), separate_tensors=True
+                )
+            elif use_cfg:
                 v_pred_uncondition = self._t2i_predict_v(
                     image_embeds,
                     indexes_image_uncondition,
@@ -1019,44 +1276,13 @@ class NEOChatModel(PreTrainedModel):
                     image_size=image_size,
                     decoder_output=paired[1] if paired is not None else None,
                 )
-                if cfg_norm == "cfg_zero_star":
-                    positive_flat = v_pred_condition.view(batch_size, -1)
-                    negative_flat = v_pred_uncondition.view(batch_size, -1)
-
-                    alpha = optimized_scale(positive_flat, negative_flat)
-                    alpha = alpha.view(
-                        batch_size, *([1] * (len(v_pred_condition.shape) - 1))
-                    )
-                    alpha = alpha.to(positive_flat.dtype)
-
-                    if step_i <= 0:
-                        v_pred = v_pred_condition * 0.0
-                    else:
-                        v_pred = v_pred_uncondition * alpha + cfg_scale * (
-                            v_pred_condition - v_pred_uncondition * alpha
-                        )
+            if use_cfg:
+                if cfg_norm == "cfg_zero_star" and step_i == 0:
+                    v_pred = torch.zeros_like(v_pred_condition)
                 else:
-                    v_pred = v_pred_uncondition + cfg_scale * (
-                        v_pred_condition - v_pred_uncondition
+                    v_pred = apply_cfg(
+                        v_pred_condition, v_pred_uncondition, cfg_scale, cfg_norm
                     )
-                    if cfg_norm == "global":
-                        norm_v_condition = torch.norm(
-                            v_pred_condition, dim=(1, 2), keepdim=True
-                        )
-                        norm_v_cfg = torch.norm(v_pred, dim=(1, 2), keepdim=True)
-                        scale = (norm_v_condition / (norm_v_cfg + 1e-8)).clamp(
-                            min=0, max=1.0
-                        )
-                        v_pred = v_pred * scale
-                    elif cfg_norm == "channel":
-                        norm_v_condition = torch.norm(
-                            v_pred_condition, dim=-1, keepdim=True
-                        )
-                        norm_v_cfg = torch.norm(v_pred, dim=-1, keepdim=True)
-                        scale = (norm_v_condition / (norm_v_cfg + 1e-8)).clamp(
-                            min=0, max=1.0
-                        )
-                        v_pred = v_pred * scale
             else:
                 v_pred = v_pred_condition
 

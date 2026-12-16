@@ -197,7 +197,10 @@ def _load_weights_into_module(module: torch.nn.Module, weights_iter) -> None:
         # updates must land in the load-dtype originals, not in a use's copies
         leave_use_dtype(module)
         restore_weight_snapshot(module)
-        model_params = dict(module.named_parameters())
+        get_params = getattr(
+            module, "get_weight_update_parameters", module.named_parameters
+        )
+        model_params = dict(get_params())
         weights_iter = _iter_module_weight_updates(module, weights_iter, model_params)
 
         offload_managers: list = []
@@ -324,6 +327,10 @@ def load_weights_into_model(
             logger.warning("Skipping weight update: parameter %r not found", name)
             continue
         param = model_params[name]
+        update_loader = getattr(param, "weight_update_loader", None)
+        if update_loader is not None:
+            update_loader(param, loaded_weight)
+            continue
         weight_loader = getattr(param, "weight_loader", None)
         if callable(weight_loader):
             if shard_id is not None:

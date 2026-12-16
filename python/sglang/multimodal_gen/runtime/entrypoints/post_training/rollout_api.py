@@ -144,6 +144,9 @@ def _slice_rollout_trajectory_for_sample(
         rollout_debug_tensors=debug_tensors,
         denoising_env=denoising_env,
         dit_trajectory=dit_trajectory,
+        actions=rtd.actions[sample_idx : sample_idx + 1]
+        if rtd.actions is not None
+        else None,
     )
 
 
@@ -207,7 +210,7 @@ def _build_response(
     """
     rollout: bool - set to False when evaluating the model
     """
-    batch_size = result.output.shape[0]
+    batch_size = len(result.output)
     inference_time_s = (
         result.metrics.total_duration_s
         if result.metrics and result.metrics.total_duration_s > 0
@@ -271,6 +274,11 @@ def _build_response(
                 rollout_debug_tensors=serialized_debug_tensors,
                 denoising_env=serialized_denoising_env,
                 dit_trajectory=serialized_dit_trajectory,
+                actions=(
+                    _maybe_serialize(per_sample_trajectory.actions[0])
+                    if per_sample_trajectory.actions is not None
+                    else None
+                ),
                 inference_time_s=inference_time_s,
                 peak_memory_mb=peak_memory_mb,
             )
@@ -369,7 +377,10 @@ def _build_sampling_kwargs(request: RolloutRequest) -> dict:
         fps=request.fps,
         image_path=request.image_path,
         rollout=request.rollout,
-        rollout_sde_type=request.rollout_sde_type,
+        # Let the model specify its default integrator.
+        rollout_sde_type=request.rollout_sde_type
+        if "rollout_sde_type" in request.model_fields_set
+        else None,
         rollout_noise_level=request.rollout_noise_level,
         rollout_log_prob_no_const=request.rollout_log_prob_no_const,
         rollout_debug_mode=request.rollout_debug_mode,
@@ -447,7 +458,10 @@ async def rollout_generate(request: RolloutRequest):
     rollout_responses = _build_response(
         request_id, request.prompt, seed, request.rollout, output_batch
     )
-    payload = [r.model_dump() for r in rollout_responses]
+    payload = [
+        r.model_dump(exclude={"actions"} if r.actions is None else None)
+        for r in rollout_responses
+    ]
     return Response(
         content=msgspec.msgpack.encode(payload),
         media_type="application/msgpack",

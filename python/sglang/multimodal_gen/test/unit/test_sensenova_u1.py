@@ -512,10 +512,14 @@ def test_sensenova_u1_registry_resolves_local_and_hf_paths(tmp_path):
     assert local_model_info.pipeline_config_cls is SenseNovaU1PipelineConfig
     assert local_model_info.sampling_param_cls is SenseNovaU1SamplingParams
 
-    model_info = get_model_info("sensenova/SenseNova-U1.5-8B-MoT")
-    assert model_info is not None
-    assert model_info.pipeline_config_cls is SenseNovaU1PipelineConfig
-    assert model_info.sampling_param_cls is SenseNovaU1SamplingParams
+    for model_id in (
+        "sensenova/SenseNova-U1.5-8B-MoT",
+        "sensenova/SenseNova-U1.6-8B-MoT",
+    ):
+        model_info = get_model_info(model_id)
+        assert model_info is not None
+        assert model_info.pipeline_config_cls is SenseNovaU1PipelineConfig
+        assert model_info.sampling_param_cls is SenseNovaU1SamplingParams
 
     modelscope_id = "SenseNova/SenseNova-U1.5-8B-MoT"
     assert is_registered_diffusion_model_path(modelscope_id)
@@ -777,27 +781,20 @@ def test_sensenova_u1_scheduler_merge_and_split_preserve_request_order():
     assert scheduler._try_merge_generation_reqs(requests) is None
 
 
-def test_sensenova_u1_rejects_multi_gpu_during_arg_validation():
-    config = SenseNovaU1PipelineConfig()
+def _server_args(**options):
+    # Exercise U1 validation independently of platform auto-tuning.
+    with patch.object(ServerArgs, "__post_init__", return_value=None):
+        return ServerArgs(model_path="u1", _explicit_arg_names=set(options), **options)
 
-    with pytest.raises(ValueError, match="num_gpus=1"):
-        config.validate_server_args(
-            SimpleNamespace(
-                num_gpus=2,
-                enable_torch_compile=False,
-                lora_path=None,
-                attention_backend=None,
-                component_attention_backends={},
-            )
-        )
+
+def test_sensenova_u1_rejects_mismatched_parallel_degrees():
+    with pytest.raises(ValueError, match="tp-size"):
+        SenseNovaU1PipelineConfig().validate_server_args(_server_args(num_gpus=2))
 
 
 def test_sensenova_u1_clears_auto_tuned_runtime_defaults():
     config = SenseNovaU1PipelineConfig()
-    args = SimpleNamespace(
-        num_gpus=1,
-        enable_torch_compile=False,
-        lora_path=None,
+    args = _server_args(
         component_residency={"transformer": "layerwise-offload"},
         cpu_offload_components=["transformer"],
         dit_cpu_offload=True,
@@ -806,19 +803,13 @@ def test_sensenova_u1_clears_auto_tuned_runtime_defaults():
         vae_cpu_offload=True,
         dit_layerwise_offload=True,
         layerwise_offload_components=["transformer"],
-        quantization=None,
-        quantization_ignored_layers=None,
-        transformer_weights_path=None,
         component_paths={"model": "/tmp/component"},
         component_weights_paths={"model": "/tmp/model.safetensors"},
-        component_quantizations={},
-        component_quantization_ignored_layers={},
-        component_precisions={},
         attention_backend="aiter",
         component_attention_backends={"text_encoder": "torch_sdpa"},
         attention_backend_config={"foo": "bar"},
-        is_arg_explicitly_set=lambda _name: False,
     )
+    args._explicit_arg_names.clear()
 
     config.validate_server_args(args)
 
@@ -839,32 +830,7 @@ def test_sensenova_u1_clears_auto_tuned_runtime_defaults():
 
 def test_sensenova_u1_allows_explicit_resident_component_residency():
     config = SenseNovaU1PipelineConfig()
-    args = SimpleNamespace(
-        num_gpus=1,
-        enable_torch_compile=False,
-        lora_path=None,
-        component_residency={"transformer": "resident"},
-        cpu_offload_components=None,
-        dit_cpu_offload=False,
-        text_encoder_cpu_offload=False,
-        image_encoder_cpu_offload=False,
-        vae_cpu_offload=False,
-        dit_layerwise_offload=False,
-        layerwise_offload_components=None,
-        quantization=None,
-        quantization_ignored_layers=None,
-        transformer_weights_path=None,
-        component_paths={},
-        component_weights_paths={},
-        component_quantizations={},
-        component_quantization_ignored_layers={},
-        component_precisions={},
-        attention_backend=None,
-        component_attention_backends={},
-        attention_backend_config={},
-        is_arg_explicitly_set=lambda name: name == "component_residency",
-    )
-
+    args = _server_args(component_residency={"transformer": "resident"})
     config.validate_server_args(args)
 
     assert args.component_residency == {"transformer": "resident"}
@@ -874,7 +840,6 @@ def test_sensenova_u1_allows_explicit_resident_component_residency():
     ("override", "expected"),
     [
         ({"enable_torch_compile": True}, "torch.compile"),
-        ({"lora_path": "sensenova/SenseNova-U1.5-8B-MoT-LoRAs"}, "LoRA adapters"),
         (
             {"component_residency": {"transformer": "component-offload"}},
             "component residency offload",
@@ -886,18 +851,24 @@ def test_sensenova_u1_allows_explicit_resident_component_residency():
         ({"vae_cpu_offload": True}, "VAE CPU offload"),
         ({"dit_layerwise_offload": True}, "DiT layerwise offload"),
         ({"layerwise_offload_components": ["transformer"]}, "layerwise offload"),
-        ({"quantization": "fp8"}, "quantization"),
+        ({"quantization": "int4"}, "quantization"),
         ({"quantization_ignored_layers": ["foo"]}, "quantization ignored layers"),
         (
-            {"transformer_weights_path": "/tmp/transformer.safetensors"},
-            "pre-quantized transformer weights",
+            {
+                "transformer_weights_path": "/tmp/transformer.safetensors",
+                "quantization": "fp8",
+            },
+            "without online quantization",
         ),
         ({"component_paths": {"model": "/tmp/component"}}, "component path overrides"),
         (
             {"component_weights_paths": {"model": "/tmp/model.safetensors"}},
             "component weight path overrides",
         ),
-        ({"component_quantizations": {"transformer": "fp8"}}, "component quantization"),
+        (
+            {"component_quantizations": {"text_encoder": "fp8"}},
+            "component quantization",
+        ),
         (
             {"component_quantization_ignored_layers": {"transformer": ["foo"]}},
             "component quantization ignored layers",
@@ -913,44 +884,67 @@ def test_sensenova_u1_allows_explicit_resident_component_residency():
 )
 def test_sensenova_u1_rejects_unsupported_runtime_modes(override, expected):
     config = SenseNovaU1PipelineConfig()
-    args = {
-        "num_gpus": 1,
-        "enable_torch_compile": False,
-        "lora_path": None,
-        "component_residency": None,
-        "cpu_offload_components": None,
-        "dit_cpu_offload": None,
-        "text_encoder_cpu_offload": None,
-        "image_encoder_cpu_offload": None,
-        "vae_cpu_offload": False,
-        "dit_layerwise_offload": None,
-        "layerwise_offload_components": None,
-        "quantization": None,
-        "quantization_ignored_layers": None,
-        "transformer_weights_path": None,
-        "component_paths": {},
-        "component_weights_paths": {},
-        "component_quantizations": {},
-        "component_quantization_ignored_layers": {},
-        "component_precisions": {},
-        "attention_backend": None,
-        "component_attention_backends": {},
-        "attention_backend_config": {},
-    }
-    args.update(override)
-
     with pytest.raises(ValueError, match=expected):
-        config.validate_server_args(SimpleNamespace(**args))
+        config.validate_server_args(_server_args(**override))
 
 
-def test_sensenova_u1_rejects_direct_server_args_quantization():
+@pytest.mark.parametrize(
+    "options",
+    [
+        dict(tp_size=2, quantization="fp8"),
+        dict(sp_degree=2, use_fsdp_inference=True, quantization="fp8"),
+        dict(enable_cfg_parallel=True, use_fsdp_inference=True),
+        dict(enable_cfg_parallel=True),
+    ],
+)
+def test_parallel_configuration(options):
+    SenseNovaU1PipelineConfig().validate_server_args(
+        _server_args(num_gpus=2, **options)
+    )
+
+
+@pytest.mark.parametrize(
+    "options", [dict(tp_size=2), dict(sp_degree=2, hsdp_shard_dim=1)]
+)
+def test_reject_unsupported_fsdp_combinations(options):
+    with pytest.raises(ValueError, match="FSDP"):
+        SenseNovaU1PipelineConfig().validate_server_args(
+            _server_args(num_gpus=2, use_fsdp_inference=True, **options)
+        )
+
+
+@pytest.mark.parametrize("option", ["component_paths", "component_weights_paths"])
+def test_quantized_component_path(option):
+    args = _server_args(
+        num_gpus=4,
+        tp_size=2,
+        sp_degree=2,
+        use_fsdp_inference=True,
+        **{option: {"transformer": "export"}},
+    )
+    SenseNovaU1PipelineConfig().validate_server_args(args)
+    assert args.transformer_weights_path == "export"
+
+
+def test_component_fp8_options():
+    args = _server_args(
+        num_gpus=1,
+        component_quantizations={"transformer": "fp8"},
+        component_quantization_ignored_layers={"transformer": ["self_attn.q_proj"]},
+    )
+    SenseNovaU1PipelineConfig().validate_server_args(args)
+    assert args.quantization == "fp8"
+    assert args.quantization_ignored_layers == ["self_attn.q_proj"]
+
+
+def test_sensenova_u1_rejects_unsupported_quantization():
     config = SenseNovaU1PipelineConfig()
 
     with pytest.raises(ValueError, match="quantization"):
         ServerArgs(
             model_path="sensenova/SenseNova-U1.5-8B-MoT",
             pipeline_config=config,
-            quantization="fp8",
+            quantization="int4",
         )
 
 
@@ -1032,6 +1026,7 @@ def test_sensenova_u1_generation_stage_uses_sglang_params_and_single_model_batch
         seed=123,
     )
     batch = SimpleNamespace(
+        sampling_params=sampling,
         prompt=sampling.prompt,
         width=sampling.width,
         height=sampling.height,
@@ -1077,6 +1072,7 @@ def test_sensenova_u1_generation_stage_passes_dynamic_batch_inputs():
         seed=7,
     )
     batch = SimpleNamespace(
+        sampling_params=sampling,
         prompt=["first prompt", "a longer second prompt"],
         width=sampling.width,
         height=sampling.height,
@@ -1146,6 +1142,7 @@ def test_sensenova_u1_generation_stage_rejects_batched_think_mode():
         think_mode=True,
     )
     batch = SimpleNamespace(
+        sampling_params=sampling,
         prompt=["first prompt", "second prompt"],
         width=sampling.width,
         height=sampling.height,

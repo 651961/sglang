@@ -110,6 +110,7 @@ class RolloutResponse(BaseModel):
     rollout_debug_tensors: Optional[dict[str, Any]] = None
     denoising_env: Optional[dict[str, Any]] = None
     dit_trajectory: Optional[dict[str, Any]] = None
+    actions: Optional[list[dict[str, Any]]] = None
 
     inference_time_s: Optional[float] = None
     peak_memory_mb: Optional[float] = None

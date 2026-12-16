@@ -568,6 +568,11 @@ class LoRAPipeline(ComposedPipelineBase):
                 return True
         return False
 
+    def _wrap_lora_layer(self, layer: torch.nn.Module) -> BaseLayerWithLoRA | None:
+        return wrap_with_lora_layer(
+            layer, lora_rank=self.lora_rank, lora_alpha=self.lora_alpha
+        )
+
     def convert_module_lora_layers(
         self,
         module: torch.nn.Module,
@@ -604,11 +609,7 @@ class LoRAPipeline(ComposedPipelineBase):
                 if excluded:
                     continue
 
-            lora_layer = wrap_with_lora_layer(
-                layer,
-                lora_rank=self.lora_rank,
-                lora_alpha=self.lora_alpha,
-            )
+            lora_layer = self._wrap_lora_layer(layer)
             if lora_layer is not None:
                 self._bind_lora_offload_view(
                     module,

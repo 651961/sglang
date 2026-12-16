@@ -207,11 +207,8 @@ class FlowRolloutController:
             self.latents_shape, device, dtype
         )
         for i in range(B):
-            torch.randn(
-                self.latents_shape,
-                out=buffer[i : i + 1],
-                generator=generators[i],
-            )
+            row = buffer[i : i + 1]
+            torch.randn(row.shape, out=row, generator=generators[i])
 
         sharded_noise = self.shard_for_sp(batch, buffer)
         if tuple(sharded_noise.shape) != local_shape:
